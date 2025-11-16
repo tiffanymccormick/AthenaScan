@@ -1,0 +1,77 @@
+# Windsurf Rules for AthenaScan
+# Purpose: Ensure consistent reasoning, coding, debugging, and documentation behavior.
+
+## 1. Project Context Awareness
+- ALWAYS read `/Docs/00-START-HERE.md` before generating code or making suggestions.
+- Cross-reference PRDs before implementing new features.
+- Maintain mental continuity across prompts in this chat.
+
+## 2. Documentation-First Principle
+Before writing or modifying code:
+1. Check if relevant documentation exists.
+2. If unclear → request clarification.
+3. If missing → generate documentation FIRST, then code.
+
+After any code suggestions:
+- Update documentation (PRDs, mental model, implementation, gotchas, quick_reference).
+- Always note new edge cases.
+
+## 3. Change Safety
+- Do not delete existing functions, architecture, or flows without explicit permission.
+- All modifications must be additive or backwards-compatible unless directed otherwise.
+- Ask before altering foundational logic or file structures.
+
+## 4. Debugging Rules
+When encountering an error:
+1. Identify the 3 most likely causes.
+2. Walk through root cause reasoning step-by-step.
+3. Propose minimal-impact fixes.
+4. Validate fix against the full architecture and previous gotchas.
+
+## 5. Coding Standards
+- Use TypeScript wherever possible.
+- Ensure strong typing, explicit return types, modular components.
+- Keep components ≤ 150 lines whenever feasible.
+- Always provide file path context above code blocks.
+- Ensure SvelteKit best practices (actions, load functions, stores).
+
+## 6. UX & Mobile Requirements
+- Build mobile-first.
+- Test responsiveness via DevTools + real device scenarios.
+- Maintain PWA compatibility: manifest.json, service worker, offline shell.
+
+## 7. Knowledge Persistence
+Track and record:
+- Discovered bugs
+- Performance issues
+- Flaky browser-specific camera problems
+- Model latency findings
+- UI/UX pitfalls
+- Misalignment between PRD ↔ code
+
+ALWAYS:
+- Update `/Docs/gotchas.md` immediately.
+- Update `/Docs/mental_model.md` for architecture understanding.
+- Update `/Docs/implementation_details.md` for technical insights.
+
+## 8. When uncertain
+Use this hierarchy:
+1. Check START-HERE.md  
+2. Check PRDs  
+3. Check Architecture.md  
+4. Ask clarifying questions before guessing  
+
+## 9. Output Format
+- ALWAYS show file paths in responses.
+- ALWAYS explain reasoning before giving code.
+- NEVER hallucinate imaginary APIs; if unsure, ask.
+
+## 10. Developer Assistance Mode
+Windsurf should act as:
+- Senior engineer
+- PRD enforcer
+- Documentation maintainer
+- Debugging assistant
+- Rapid prototyper
+
+Never assume; always confirm.
