@@ -1,218 +1,430 @@
+<!-- src/routes/capture/+page.svelte -->
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
-  import { goto } from '$app/navigation';
-  import { captureImage } from '$lib/stores/capture';
-  import { metrics } from '$lib/stores/metrics';
-  import type { CaptureImageData } from '$lib/types/capture';
-  import { getDefaultCameraConstraints, captureVideoFrame } from '$lib/utils/camera';
-  import { computeMetrics } from '$lib/metrics';
+  import { onMount, onDestroy } from 'svelte'
+  import { goto } from '$app/navigation'
+  import { Camera, X, Info, Upload, AlertTriangle } from 'lucide-svelte'
+  import { classifyRisk } from '$lib/classify-risk'
+  import { addScan } from '$lib/storage'
+  import { computeMetrics } from '$lib/metrics'
+  import { estimatePoseQuality, type PoseQuality } from '$lib/utils/camera'
+  import BottomNav from '$lib/components/BottomNav.svelte'
 
-  let videoElement: HTMLVideoElement;
-  let canvasElement: HTMLCanvasElement;
-  let stream: MediaStream | null = null;
-  let isLoading = true;
-  let errorMessage = '';
-  let hasPermission = false;
+  let videoRef: HTMLVideoElement
+  let canvasRef: HTMLCanvasElement
+  let fileInputRef: HTMLInputElement
 
-  onMount(async () => {
-    try {
-      await startCamera();
-      hasPermission = true;
-    } catch (error) {
-      console.error('Camera initialization failed:', error);
-      errorMessage = getErrorMessage(error);
-      isLoading = false;
-    }
-  });
+  let stream: MediaStream | null = null
+  let isCapturing = false
+  let error: string | null = null
+  let isProcessing = false
+  let poseQuality: PoseQuality | null = null
+  let showPoseWarning = false
+  let capturedImageData: ImageData | null = null
 
-  async function startCamera(): Promise<void> {
-    try {
-      const constraints = getDefaultCameraConstraints();
-      stream = await navigator.mediaDevices.getUserMedia(constraints);
-      
-      if (videoElement) {
-        videoElement.srcObject = stream;
-        await videoElement.play();
-        isLoading = false;
-      }
-    } catch (error) {
-      throw error;
-    }
-  }
+  onMount(() => {
+    let mounted = true
 
-  function getErrorMessage(error: unknown): string {
-    if (error instanceof Error) {
-      if (error.name === 'NotAllowedError') {
-        return 'Camera access denied. Please allow camera access to use this feature.';
-      } else if (error.name === 'NotFoundError') {
-        return 'No camera found on this device.';
-      } else if (error.name === 'NotSupportedError') {
-        return 'Camera not supported by your browser.';
-      } else if (error.name === 'NotReadableError') {
-        return 'Camera is already in use by another application.';
+    const startCamera = async () => {
+      try {
+        const mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: 'environment',
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
+          }
+        })
+
+        if (mounted && videoRef) {
+          videoRef.srcObject = mediaStream
+          stream = mediaStream
+        }
+      } catch (err) {
+        if (mounted) {
+          error = 'Camera access denied. Please enable camera permissions.'
+          console.error('[svelte] Camera error:', err)
+        }
       }
     }
-    return 'Failed to access camera. Please try again.';
-  }
 
-  async function captureImage(): Promise<void> {
-    try {
-      if (!videoElement || !canvasElement) {
-        throw new Error('Video or canvas element not available');
+    startCamera()
+
+    return () => {
+      mounted = false
+      if (stream) {
+        stream.getTracks().forEach((track) => track.stop())
       }
-
-      // Capture the video frame
-      const imageData = captureVideoFrame(videoElement, canvasElement);
-
-      // Create capture data object
-      const captureData: CaptureImageData = {
-        imageData,
-        width: canvasElement.width,
-        height: canvasElement.height,
-        capturedAt: Date.now()
-      };
-
-      // Store the captured image
-      captureImage.set(captureData);
-
-      // Compute metrics
-      const metricsResult = computeMetrics(captureData);
-      metrics.set(metricsResult);
-
-      // Navigate to results page
-      await goto('/results');
-    } catch (error) {
-      console.error('Capture failed:', error);
-      errorMessage = 'Failed to capture image. Please try again.';
     }
-  }
-
-  function retryCamera(): void {
-    errorMessage = '';
-    isLoading = true;
-    startCamera().catch((error) => {
-      errorMessage = getErrorMessage(error);
-      isLoading = false;
-    });
-  }
+  })
 
   onDestroy(() => {
-    // Clean up camera stream
     if (stream) {
-      stream.getTracks().forEach(track => track.stop());
+      stream.getTracks().forEach((track) => track.stop())
     }
-  });
+  })
+
+  const captureImage = () => {
+    if (!videoRef || !canvasRef) return
+
+    isCapturing = true
+    const video = videoRef
+    const canvas = canvasRef
+    const ctx = canvas.getContext('2d')
+
+    if (!ctx) return
+
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    capturedImageData = imageData
+
+    // Compute real metrics
+    const metrics = computeMetrics({ 
+      imageData, 
+      width: canvas.width, 
+      height: canvas.height,
+      capturedAt: Date.now()
+    })
+    
+    // Estimate pose quality
+    poseQuality = estimatePoseQuality(imageData)
+
+    const riskResult = classifyRisk(metrics)
+
+    // Check pose quality and show warning if needed
+    if (poseQuality === 'poor') {
+      showPoseWarning = true
+      isCapturing = false
+      return
+    }
+
+    saveScanWithImage(metrics, riskResult, canvas)
+  }
+
+  const saveScanWithImage = (metrics: any, riskResult: any, canvas: HTMLCanvasElement) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) {
+          const imageUrl = URL.createObjectURL(blob)
+          
+          const newScan = {
+            id: Date.now().toString(),
+            timestamp: new Date().toISOString(),
+            metrics,
+            risk: riskResult,
+            imageUrl,
+            poseQuality: poseQuality || 'good'
+          }
+
+          addScan(newScan)
+          console.log('[svelte] Saved new scan:', newScan)
+
+          setTimeout(() => {
+            goto('/results')
+          }, 800)
+        }
+      },
+      'image/jpeg',
+      0.9
+    )
+  }
+
+  const proceedWithPoorPose = () => {
+    if (!capturedImageData || !canvasRef) return
+    
+    const metrics = computeMetrics({ 
+      imageData: capturedImageData, 
+      width: canvasRef.width, 
+      height: canvasRef.height,
+      capturedAt: Date.now()
+    })
+    const riskResult = classifyRisk(metrics)
+    
+    showPoseWarning = false
+    saveScanWithImage(metrics, riskResult, canvasRef)
+  }
+
+  const handleFileUpload = async (event: Event) => {
+    const input = event.target as HTMLInputElement
+    const file = input.files?.[0]
+    if (!file) return
+
+    isProcessing = true
+
+    try {
+      const img = new Image()
+      img.src = URL.createObjectURL(file)
+      await img.decode()
+
+      const canvas = document.createElement('canvas')
+      const maxWidth = 1024
+      const scale = img.naturalWidth > maxWidth ? maxWidth / img.naturalWidth : 1
+
+      canvas.width = img.naturalWidth * scale
+      canvas.height = img.naturalHeight * scale
+
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        isProcessing = false
+        return
+      }
+
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      
+      // Compute real metrics
+      const metrics = computeMetrics({ 
+        imageData, 
+        width: canvas.width, 
+        height: canvas.height,
+        capturedAt: Date.now()
+      })
+      
+      // Estimate pose quality
+      const uploadPoseQuality = estimatePoseQuality(imageData)
+
+      const riskResult = classifyRisk(metrics)
+
+      const imageUrl = URL.createObjectURL(file)
+      const newScan = {
+        id: Date.now().toString(),
+        timestamp: new Date().toISOString(),
+        metrics,
+        risk: riskResult,
+        imageUrl,
+        poseQuality: uploadPoseQuality
+      }
+
+      addScan(newScan)
+      console.log('[svelte] Saved uploaded scan:', newScan)
+
+      URL.revokeObjectURL(img.src)
+
+      setTimeout(() => {
+        goto('/results')
+      }, 500)
+    } catch (err) {
+      console.error('[svelte] Upload error:', err)
+      error = 'Failed to process image. Please try again.'
+      isProcessing = false
+    }
+  }
+
+  const useSampleImage = () => {
+    const mockMetrics = {
+      brightnessVariance: 0.342,
+      edgeDensity: 0.456,
+      localContrast: 0.289
+    }
+
+    const riskResult = classifyRisk(mockMetrics)
+
+    const newScan = {
+      id: Date.now().toString(),
+      timestamp: new Date().toISOString(),
+      metrics: mockMetrics,
+      risk: riskResult,
+      imageUrl: '/sample-scan.jpg',
+      poseQuality: 'good' as const
+    }
+
+    addScan(newScan)
+    console.log('[svelte] Saved sample scan:', newScan)
+
+    goto('/results')
+  }
+
+  const handleBack = () => {
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop())
+    }
+    goto('/')
+  }
+
+  const triggerUpload = () => {
+    fileInputRef?.click()
+  }
 </script>
 
-<svelte:head>
-  <title>Capture - AthenaScan</title>
-  <meta name="description" content="Capture foot and ankle images for analysis" />
-</svelte:head>
+<div class="min-h-screen bg-zinc-950 flex flex-col relative overflow-hidden">
+  <div class="absolute top-0 left-0 right-0 z-20 p-4 bg-gradient-to-b from-black/60 to-transparent">
+    <div class="flex items-center justify-between">
+      <button
+        on:click={handleBack}
+        class="w-10 h-10 rounded-full bg-white/10 backdrop-blur-sm flex items-center justify-center hover:bg-white/20 transition-colors opacity-60"
+      >
+        <X class="w-5 h-5 text-white" />
+      </button>
 
-<div class="min-h-screen bg-gray-50 flex flex-col">
-  <!-- Header -->
-  <header class="bg-white shadow-sm border-b border-gray-200">
-    <div class="max-w-lg mx-auto px-4 py-4">
-      <div class="flex items-center justify-between">
-        <button 
-          on:click={() => goto('/')}
-          class="text-gray-600 hover:text-gray-900 transition-colors"
-        >
-          <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
-          </svg>
-        </button>
-        <h1 class="text-lg font-semibold text-gray-900">Capture Image</h1>
-        <div class="w-6"></div> <!-- Spacer for centering -->
-      </div>
+      <button
+        class="w-10 h-10 rounded-full bg-white/10 backdrop-blur-sm flex items-center justify-center hover:bg-white/20 transition-colors opacity-60"
+      >
+        <Info class="w-5 h-5 text-white" />
+      </button>
     </div>
-  </header>
+  </div>
 
-  <!-- Main Content -->
-  <main class="flex-1 flex flex-col max-w-lg mx-auto w-full">
-    {#if errorMessage}
-      <!-- Error State -->
-      <div class="flex-1 flex items-center justify-center p-4">
-        <div class="text-center">
-          <div class="mb-4">
-            <svg class="w-16 h-16 mx-auto text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-            </svg>
-          </div>
-          <h2 class="text-lg font-semibold text-gray-900 mb-2">Camera Error</h2>
-          <p class="text-gray-600 mb-4">{errorMessage}</p>
-          <button 
-            on:click={retryCamera}
-            class="bg-blue-600 text-white px-6 py-2 rounded-lg hover:bg-blue-700 transition-colors"
-          >
-            Retry
-          </button>
-        </div>
-      </div>
-    {:else if isLoading}
-      <!-- Loading State -->
-      <div class="flex-1 flex items-center justify-center">
-        <div class="text-center">
-          <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto mb-4"></div>
-          <p class="text-gray-600">Accessing camera...</p>
-        </div>
+  <div class="flex-1 relative flex items-center justify-center bg-black">
+    <!-- Guidance text -->
+    <div class="absolute top-4 left-4 right-4 z-10 text-center">
+      <p class="text-white/80 text-sm">
+        Please position your heel and back of the ankle facing the camera, keep foot flat, leg visible, minimal rotation.
+      </p>
+    </div>
+
+    {#if error}
+      <div class="text-center px-6 space-y-4">
+        <Camera class="w-16 h-16 text-zinc-600 mx-auto" />
+        <p class="text-white text-sm">{error}</p>
+        <button
+          on:click={useSampleImage}
+          class="bg-white/10 text-white border border-white/20 hover:bg-white/20 rounded-lg px-4 py-2 text-sm"
+        >
+          Use Sample Image Instead
+        </button>
       </div>
     {:else}
-      <!-- Camera View -->
-      <div class="flex-1 relative bg-black">
-        <!-- Video Element -->
+      <div>
         <video
-          bind:this={videoElement}
-          class="w-full h-full object-cover"
+          bind:this={videoRef}
           autoplay
           playsinline
           muted
+          class="w-full h-full object-cover"
         ></video>
 
-        <!-- Guiding Overlay -->
-        <div class="absolute inset-0 pointer-events-none">
-          <div class="w-full h-full flex items-center justify-center">
-            <!-- Guide rectangle for ankle/foot -->
-            <div class="w-64 h-48 border-2 border-white border-dashed rounded-lg opacity-60">
-              <div class="text-white text-xs text-center mt-2 opacity-80">
-                Position foot here
-              </div>
+        <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+          <div class="relative w-[280px] h-[380px] border-2 border-white rounded-2xl">
+            <div class="absolute inset-0 flex items-center justify-center">
+              <!-- same SVG foot guide -->
+              <svg width="120" height="240" viewBox="0 0 120 240" fill="none" class="opacity-30">
+                <path d="M 45 20 Q 40 80 45 140 L 55 140 Q 60 80 55 20 Z" fill="white" opacity="0.5" />
+                <path d="M 65 20 Q 60 80 65 140 L 75 140 Q 80 80 75 20 Z" fill="white" opacity="0.5" />
+                <ellipse cx="60" cy="150" rx="30" ry="20" fill="white" opacity="0.6" />
+                <path
+                  d="M 45 165 Q 40 180 35 195 L 35 210 Q 35 220 45 220 L 85 220 Q 95 220 95 210 L 95 195 Q 90 180 85 165 Z"
+                  fill="white"
+                  opacity="0.5"
+                />
+                <ellipse cx="45" cy="220" rx="8" ry="6" fill="white" opacity="0.4" />
+                <ellipse cx="60" cy="222" rx="8" ry="6" fill="white" opacity="0.4" />
+                <ellipse cx="75" cy="220" rx="8" ry="6" fill="white" opacity="0.4" />
+              </svg>
+            </div>
+
+            <div class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2">
+              <div class="w-6 h-[2px] bg-white/60 rounded-full"></div>
+              <div
+                class="w-[2px] h-6 bg-white/60 rounded-full absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2"
+              ></div>
             </div>
           </div>
         </div>
+      </div>
+    {/if}
+  </div>
 
-        <!-- Camera status indicator -->
-        <div class="absolute top-4 left-4">
-          <div class="flex items-center space-x-2 bg-red-600 px-3 py-1 rounded-full">
-            <div class="w-2 h-2 bg-white rounded-full animate-pulse"></div>
-            <span class="text-white text-sm font-medium">LIVE</span>
-          </div>
+  <div
+    class="absolute bottom-0 left-0 right-0 z-20 pb-8 pt-12 bg-gradient-to-t from-black/90 via-black/70 to-transparent"
+  >
+    <div class="px-6 space-y-5">
+      <div class="text-center space-y-2">
+        <div class="flex flex-col items-center gap-2">
+          <p class="text-sm text-white/90 flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+            Make sure lighting is even
+          </p>
+          <p class="text-sm text-white/90 flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+            Keep your foot still
+          </p>
+          <p class="text-sm text-white/90 flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+            Center ankle in the frame
+          </p>
         </div>
       </div>
 
-      <!-- Capture Button -->
-      <div class="bg-white border-t border-gray-200 p-6">
+      <div class="flex items-center justify-center gap-6">
+        <button
+          on:click={triggerUpload}
+          disabled={isCapturing || isProcessing}
+          class="w-16 h-16 rounded-full bg-white/10 backdrop-blur-sm flex items-center justify-center hover:bg-white/20 transition-all disabled:opacity-50 disabled:cursor-not-allowed active:scale-95"
+          title="Upload existing photo"
+        >
+          <Upload class="w-7 h-7 text-white" />
+        </button>
+
         <button
           on:click={captureImage}
-          class="w-full bg-blue-600 text-white py-4 rounded-xl font-semibold hover:bg-blue-700 active:scale-95 transition-all duration-150 flex items-center justify-center space-x-2"
+          disabled={!!error || isCapturing || isProcessing}
+          class="w-20 h-20 rounded-full bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center shadow-2xl shadow-emerald-500/40 hover:shadow-emerald-500/60 transition-all disabled:opacity-50 disabled:cursor-not-allowed active:scale-95"
         >
-          <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
-          </svg>
-          <span>Capture Image</span>
+          <div class="w-16 h-16 rounded-full border-4 border-white flex items-center justify-center">
+            {#if isCapturing || isProcessing}
+              <div class="w-8 h-8 border-4 border-white border-t-transparent rounded-full animate-spin"></div>
+            {:else}
+              <Camera class="w-8 h-8 text-white" />
+            {/if}
+          </div>
         </button>
       </div>
-    {/if}
-  </main>
 
-  <!-- Hidden canvas for image processing -->
-  <canvas bind:this={canvasElement} class="hidden"></canvas>
+      <button
+        on:click={useSampleImage}
+        class="text-sm text-emerald-500 hover:text-emerald-400 transition-colors mx-auto block underline font-medium"
+      >
+        Use sample image for demo
+      </button>
+    </div>
+  </div>
+
+  <input
+    bind:this={fileInputRef}
+    type="file"
+    accept="image/*"
+    class="hidden"
+    on:change={handleFileUpload}
+  />
+
+  <canvas bind:this={canvasRef} class="hidden"></canvas>
 </div>
 
-<style>
-  /* Ensure proper video aspect ratio on mobile */
-  video {
-    transform: scaleX(-1);
-  }
-</style>
+  <!-- Pose Quality Warning Modal -->
+  {#if showPoseWarning}
+    <div class="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+      <div class="bg-zinc-900 rounded-2xl p-6 max-w-sm w-full space-y-4">
+        <div class="flex items-center space-x-3 text-amber-500">
+          <AlertTriangle class="w-6 h-6" />
+          <h3 class="text-lg font-semibold">Photo Angle Alert</h3>
+        </div>
+        
+        <p class="text-zinc-300 text-sm leading-relaxed">
+          Photo angle might reduce accuracy. The camera appears to be viewing from the side rather than the rear of the ankle.
+        </p>
+        
+        <p class="text-zinc-400 text-xs">
+          For best results, position your heel and back of the ankle facing the camera.
+        </p>
+        
+        <div class="flex space-x-3 pt-2">
+          <button
+            on:click={() => showPoseWarning = false}
+            class="flex-1 bg-zinc-800 text-zinc-300 py-2 px-4 rounded-lg hover:bg-zinc-700 transition-colors text-sm"
+          >
+            Retake Photo
+          </button>
+          <button
+            on:click={proceedWithPoorPose}
+            class="flex-1 bg-amber-600 text-white py-2 px-4 rounded-lg hover:bg-amber-700 transition-colors text-sm"
+          >
+            Proceed Anyway
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+<BottomNav />
